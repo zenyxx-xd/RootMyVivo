@@ -155,7 +155,7 @@ private fun DirtyFragTableCard() {
         Row("5.15", stringResource(R.string.df_table_active, "5.15.196"), true),
         Row("6.1", stringResource(R.string.df_table_dead), false),
         Row("6.6", stringResource(R.string.df_table_active, "6.6.126"), true),
-        Row("6.12", stringResource(R.string.df_table_active, "6.12.86"), true),
+        Row("6.12", stringResource(R.string.df_table_active, "6.12.57"), true),
         Row("6.18", stringResource(R.string.df_table_active, "6.18.28"), true),
     )
     Surface(

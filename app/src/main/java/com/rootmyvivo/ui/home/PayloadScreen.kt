@@ -291,7 +291,7 @@ private fun UserDeviceCard(state: UiState) {
         maj == 5 && min == 10 -> "5.10.254"
         maj == 5 && min == 15 -> "5.15.196"
         maj == 6 && min == 6 -> "6.6.126"
-        maj == 6 && min == 12 -> "6.12.86"
+        maj == 6 && min == 12 -> "6.12.57"
         maj == 6 && min == 18 -> "6.18.28"
         else -> ""
     }
