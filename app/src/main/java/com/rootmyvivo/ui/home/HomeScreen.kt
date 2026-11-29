@@ -594,11 +594,6 @@ private fun RootButton(state: UiState, onRoot: () -> Unit) {
     val ready = state.payload != null || state.customPayload != null || dfOk
     val enabled = ready && !state.flowRunning
     val kernelShort = state.device?.kernelShort.orEmpty()
-    // git-id из uname (5 символов после androidNN-N-) — как чипы в
-    // поддерживаемых устройствах: «ядро 5.15.197-abcde не поддерживается»
-    val id5 = Regex("""(?:android\d+-\d+-g?)?([0-9a-f]{5,8})$""")
-        .find(state.device?.kernel.orEmpty())?.groupValues?.get(1)?.take(5)
-    val kernelLabel = if (id5 != null) "$kernelShort-$id5" else kernelShort
     // «Не поддерживается» всегда объясняет причину: нет тела в каталоге →
     // устройство; тело есть, но живой сборки под ядро нет → ядро. DirtyFrag
     // применим — обе причины не показываем
@@ -610,8 +605,8 @@ private fun RootButton(state: UiState, onRoot: () -> Unit) {
         state.catalogState == CatalogState.ERROR -> stringResource(R.string.catalog_retry)
         // Тела в каталоге нет вообще → устройство; тело есть, но живой
         // сборки под это ядро нет → ядро (в обоих случаях просим unsupported)
-        kernelLabel.isNotEmpty() ->
-            stringResource(R.string.home_btn_unsupported_kernel, kernelLabel)
+        kernelShort.isNotEmpty() ->
+            stringResource(R.string.home_btn_unsupported_kernel, kernelShort)
         else -> stringResource(R.string.status_unsupported)
     }
     // Смена состояний («Получить рут» ↔ «Не поддерживается» ↔ загрузка
@@ -884,35 +879,30 @@ private fun InfoGroup(
                 p.build.route?.let { append(" • ").append(it.uppercase()) }
             }
         }
-        // Ядро с git-id: «в списке есть, но сборка другая» видно сразу
-        val homeKernelShort = state.device?.kernelShort.orEmpty()
-        val homeId5 = Regex("""(?:android\d+-\d+-g?)?([0-9a-f]{5,8})$""")
-            .find(state.device?.kernel.orEmpty())?.groupValues?.get(1)?.take(5)
-        val homeKernelLabel = if (homeId5 != null) "$homeKernelShort-$homeId5" else homeKernelShort
         SettingsRow(
             title = stringResource(R.string.status_payload),
             description = when {
                 state.customPayload != null ->
                     stringResource(R.string.home_custom_payload_active, state.customPayload.displayName)
                 method == com.rootmyvivo.data.RootMethod.DIRTYFRAG ->
-                    stringResource(R.string.home_method_df)
+                    if (dfOk) stringResource(R.string.home_method_df)
+                    else stringResource(R.string.status_unsupported)
                 method == com.rootmyvivo.data.RootMethod.GHOSTLOCK ->
-                    glDesc ?: stringResource(R.string.payload_not_found)
+                    glDesc ?: stringResource(R.string.status_unsupported)
                 // Авто: DF — первый приоритет, как в реальном запуске
                 dfOk -> stringResource(R.string.home_method_df)
                 glDesc != null -> glDesc
-                state.deviceInCatalog ->
-                    stringResource(R.string.payload_gl_download_on_start)
-                // Ни DF, ни GL: точная причина с git-id сборки ядра
-                state.catalogState == CatalogState.READY && !state.deviceInCatalog ->
-                    if (state.device?.temporarilyUnavailable == true) {
-                        stringResource(R.string.home_method_temporarily_unavailable)
-                    } else {
-                        stringResource(R.string.home_btn_unsupported_device)
-                    }
-                state.catalogState == CatalogState.READY ->
-                    stringResource(R.string.home_btn_unsupported_kernel, homeKernelLabel)
-                else -> stringResource(R.string.catalog_error)
+                state.catalogState == CatalogState.LOADING ->
+                    stringResource(R.string.catalog_loading)
+                state.catalogState == CatalogState.ERROR ->
+                    stringResource(R.string.catalog_error)
+                // Метод временно снят (геометрия пейлоада) — честно об этом
+                state.catalogState == CatalogState.READY &&
+                    state.device?.temporarilyUnavailable == true ->
+                    stringResource(R.string.home_method_temporarily_unavailable)
+                // Ни DF, ни живого GL-пейлоада — кнопка рута неактивна,
+                // описание не вводит в заблуждение: просто «Не поддерживается»
+                else -> stringResource(R.string.status_unsupported)
             },
             icon = when {
                 state.payload != null || state.customPayload != null || dfOk -> Icons.Rounded.Terminal
