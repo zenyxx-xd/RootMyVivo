@@ -1,9 +1,12 @@
 package com.rootmyvivo.ui.home
 
-import androidx.compose.animation.Crossfade
-import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -41,12 +44,13 @@ import com.rootmyvivo.vm.UpdateDownloadState
  * «Обновить» / «Позже». Во время скачивания — прогресс-бар с мегабайтами;
  * после скачивания кнопка превращается в «Установить».
  *
- * Окно ВСЕГДА подстраивается под содержимое: высоту анимирует сам
- * Modifier.animateContentSize (280 мс), окно диалога следует за
- * контентом автоматически — никаких ручных setLayout по кадрам и
- * скрытых измерителей, которые раньше давали «слишком маленькое окно»
- * и пропадающий прогресс-бар. Чейнджлог ограничен 160dp (скролл),
- * поэтому окно не бывает выше разумного.
+ * Окно меняет высоту морфом, как в FinaSU (AnimatedContent +
+ * SizeTransform(clip = false)): контейнер плавно перетекает от высоты
+ * старого содержимого к высоте нового, пока одно гаснет, другое
+ * появляется — Crossfade так не умеет: он держит оба состояния и
+ * скачет по максимуму. Никаких ручных setLayout по кадрам и скрытых
+ * измерителей. Чейнджлог ограничен 160dp (скролл), поэтому окно не
+ * бывает выше разумного.
  */
 private const val BODY_ANIM_MS = 280
 
@@ -64,9 +68,7 @@ fun UpdateDialog(
         Surface(
             shape = MaterialTheme.shapes.extraLarge,
             tonalElevation = 6.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .animateContentSize(tween(BODY_ANIM_MS, easing = FastOutSlowInEasing)),
+            modifier = Modifier.fillMaxWidth(),
         ) {
             Column(
                 verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -100,17 +102,22 @@ fun UpdateDialog(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                // Тело: чейнджлог (макс 160dp, скролл) ↔ прогресс — кроссфейдом,
-                // высоту ведёт animateContentSize поверхности
+                // Тело: чейнджлог (макс 160dp, скролл) ↔ прогресс — морф
+                // высоты по механизму FinaSU: AnimatedContent с
+                // SizeTransform(clip = false) — контейнер плавно
+                // перетекает между высотами состояний
                 Box(
                     Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 160.dp)
                         .clipToBounds(),
                 ) {
-                    Crossfade(
+                    AnimatedContent(
                         targetState = download != null,
-                        animationSpec = tween(BODY_ANIM_MS, easing = FastOutSlowInEasing),
+                        transitionSpec = {
+                            (fadeIn(tween(BODY_ANIM_MS, easing = FastOutSlowInEasing)) togetherWith
+                                fadeOut(tween(BODY_ANIM_MS, easing = FastOutSlowInEasing)))
+                                .using(SizeTransform(clip = false))
+                        },
                         label = "updateBody",
                     ) { progress ->
                         if (progress) {
@@ -122,6 +129,7 @@ fun UpdateDialog(
                             Column(
                                 Modifier
                                     .fillMaxWidth()
+                                    .heightIn(max = 160.dp)
                                     .verticalScroll(rememberScrollState()),
                             ) {
                                 Text(body, style = MaterialTheme.typography.bodySmall)
