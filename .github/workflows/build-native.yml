@@ -1,0 +1,169 @@
+name: Build native components
+
+# Rebuild the prebuilt artifacts from source so the committed binaries are
+# reproducible from a plain clone rather than depending on one machine:
+#   lkm/dfroot.c        -> app/src/main/jni/ko/dfroot-<kmi>.ko
+#   app/src/main/jni/*  -> app/src/main/jniLibs/arm64-v8a/libdfroot.so
+#
+# The .ko must be built in the DDK container for its KMI: kernel modules are
+# sensitive to the exact kernel version/config and cannot be cross-built with
+# the NDK or a generic clang.
+#
+# Only android15-6.6 is listed below. W1c has been tested on that KMI only, and
+# the other KMI modules are intentionally left as upstream shipped them. To
+# extend, add the KMI to the matrix after testing on real hardware.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'lkm/**'
+      - 'app/src/main/jni/**'
+      - '.github/workflows/build-native.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------- .ko
+  build-lkm:
+    name: dfroot.ko / ${{ matrix.kmi }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        kmi:
+          - android15-6.6
+    container:
+      image: ghcr.io/ylarod/ddk-min:${{ matrix.kmi }}-20260828
+      options: --privileged
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and strip dfroot.ko
+        run: |
+          set -e
+          cd lkm
+          make -j"$(nproc)"
+          # Strip debug/metadata sections. This ko is written into the page
+          # cache page by page, so its size directly limits whether the write
+          # fits; .BTF/.comment have no runtime use here.
+          llvm-objcopy --strip-unneeded \
+            -R .comment -R .note.gnu.property \
+            -R .note.Linux -R .note.GNU-stack \
+            -R .BTF -R .BTF.base -R .llvm_addrsig \
+            -R .hyp.text -R .hyp.bss -R .hyp.rodata -R .hyp.event_ids \
+            -R .hyp.patchable_function_entries -R .hyp.data \
+            dfroot.ko
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          cp dfroot.ko "$GITHUB_WORKSPACE/out/dfroot-${{ matrix.kmi }}.ko"
+          ls -la "$GITHUB_WORKSPACE/out/"
+          make clean
+
+      - name: Verify W1c is present
+        run: |
+          set -e
+          KO="out/dfroot-${{ matrix.kmi }}.ko"
+          strings -n 6 "$KO" > /tmp/s.txt
+          for needle in '__tracepoint_sys_exit' '/sys/kernel/btf/vmlinux' 'disarmed'; do
+            if ! grep -qF "$needle" /tmp/s.txt; then
+              echo "::error::$KO missing W1c marker: $needle"
+              exit 1
+            fi
+          done
+          echo "OK: $KO carries W1c"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lkm-${{ matrix.kmi }}
+          path: out/dfroot-${{ matrix.kmi }}.ko
+
+  # ------------------------------------------------------- libdfroot.so
+  build-dfroot-so:
+    needs: build-lkm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Collect rebuilt KMIs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: lkm-*
+          path: out
+          merge-multiple: true
+
+      - name: Install rebuilt KMIs into jni/ko
+        run: |
+          set -e
+          ls -la out/
+          # .incbin references fixed filenames under jni/ko/, so only overwrite
+          # the one this matrix rebuilt. The other KMIs stay exactly as the repo
+          # shipped them, so unverified modules are never swapped in.
+          for f in out/dfroot-*.ko; do
+            base=$(basename "$f")
+            if [ -f "app/src/main/jni/ko/$base" ]; then
+              cp "$f" "app/src/main/jni/ko/$base"
+              echo "replaced $base"
+            else
+              echo "::warning::artifact $base has no matching repo file, skipped"
+            fi
+          done
+          ls -la app/src/main/jni/ko/
+
+      - name: Set up NDK
+        run: |
+          echo "y" | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            --install "ndk;29.0.14206865" > /dev/null
+          echo "NDK=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      - name: Build libdfroot.so
+        working-directory: app/src/main/jni
+        run: |
+          set -e
+          BIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CC="$BIN/aarch64-linux-android34-clang"
+          STRIP="$BIN/llvm-strip"
+
+          # splicehelper: a freestanding static binary that dfexp.c later embeds
+          # via .incbin "splicehelper". Back up the copy in the repo first and
+          # restore it after the build, so the commit stays clean.
+          cp splicehelper /tmp/splicehelper.orig
+
+          "$CC" splicehelper.c -o splicehelper \
+            -nodefaultlibs -nostartfiles -ffreestanding -static
+          "$STRIP" splicehelper
+          ls -la splicehelper
+
+          "$CC" -fPIE -I. dfexp.c libcxx.S elf_parser.c \
+            -o /tmp/libdfroot.so -llog -Wl,-z,max-page-size=16384
+          ls -la /tmp/libdfroot.so
+          sha256sum /tmp/libdfroot.so
+
+      - name: Verify embedded KO and W1c strings
+        run: |
+          set -e
+          python3 tools/verify_dfroot.py /tmp/libdfroot.so
+
+      - name: Compare against committed binaries
+        run: |
+          set -e
+          cp /tmp/splicehelper.orig app/src/main/jni/splicehelper
+          # The only expected difference is .note.gnu.build-id, derived from the
+          # build timestamp, so sizes must match but bytes will not. A real source
+          # change shows up as a size change and has to be committed by hand.
+          cmp_size() {
+            a=$(stat -c %s "$1")
+            b=$(stat -c %s "$2")
+            if [ "$a" != "$b" ]; then
+              echo "::error::$2 is $b bytes but the rebuild is $a - commit the new binary"
+              return 1
+            fi
+            echo "size ok: $2 ($a bytes)"
+          }
+          cmp_size /tmp/libdfroot.so app/src/main/jniLibs/arm64-v8a/libdfroot.so
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libdfroot
+          path: /tmp/libdfroot.so

@@ -101,31 +101,40 @@ class DirtyFragRunner(private val variant: KsuVariant) {
         val customPkg = prefs.customManagerPkg
         val savedPkg = if (prefs.managerVariant == variant.id) prefs.managerPackage else ""
         val pkg = actualPkg ?: customPkg.ifEmpty { savedPkg.ifEmpty { variant.packageName } }
-        suManager = pkg
 
         // ksud приоритетом: 1) nativeLibraryDir установленного пакета —
         // мгновенно, без распаковки (extractNativeLibs=true); 2) DEFLATE-распайп
         // libksud.so из base.apk установленного пакета; 3) из стейдженного
         // manager.apk; 4) assets/ksud — фолбэк для пустой установки
+        //
+        // ВАЖНО: ksud обязан быть от ТОГО ЖЕ пакета, что попадёт в
+        // su_manager. ksud и модуль общаются по uapi-версии (ksud 3.3.0 -> uapi:4,
+        // ksud 3.3.1 -> uapi:5). Если подсунуть ksud от другого менеджера,
+        // модуль отвергает --package-name и уходит в собственный
+        // search_manager по /data/app. Поэтому берём ksud только из pkg и,
+        // если его там нет, НЕ подставляем чужой: тогда честно используем
+        // assets/ksud вместе с его же пакетом.
         var ksudStaged = false
-        for (p in listOf(pkg, customPkg, savedPkg, variant.packageName).filter { it.isNotEmpty() }.distinct()) {
+        var ksudPkg = pkg
+        if (pkg.isNotEmpty()) {
             try {
-                val info = ctx.packageManager.getApplicationInfo(p, 0)
+                val info = ctx.packageManager.getApplicationInfo(pkg, 0)
                 val lib = File(info.nativeLibraryDir, "libksud.so")
                 if (lib.isFile && lib.length() > 0) {
                     stageBin(ctx, lib, "ksud")
                     ksudStaged = true
-                    break
-                }
-                if (info.sourceDir != null && stageKsudFromApk(File(info.sourceDir), File(dp, "ksud"))) {
+                } else if (info.sourceDir != null &&
+                    stageKsudFromApk(File(info.sourceDir), File(dp, "ksud"))) {
                     ksudStaged = true
-                    break
                 }
             } catch (_: Exception) {
             }
         }
         if (!ksudStaged && apk.exists()) ksudStaged = stageKsudFromApk(apk, File(dp, "ksud"))
         if (!ksudStaged) {
+            // Фолбэк assets/ksud: он соответствует variant.packageName, а не
+            // произвольному pkg — фиксируем пару, чтобы не рассинхронизировать
+            ksudPkg = variant.packageName
             val tmp = File(dpCtx(ctx).filesDir, "ksud_asset")
             Files.copy(
                 dpCtx(ctx).assets.open("ksud").use { it.readBytes() }.inputStream(),
@@ -135,6 +144,7 @@ class DirtyFragRunner(private val variant: KsuVariant) {
             stageBin(ctx, tmp, "ksud")
             tmp.delete()
         }
+        suManager = ksudPkg
 
         val nativeDir = ctx.applicationInfo.nativeLibraryDir
         stageBin(ctx, File(nativeDir, "libbootstrap.so"), "bootstrap")
@@ -144,7 +154,7 @@ class DirtyFragRunner(private val variant: KsuVariant) {
         // менеджера, чей ksud стейджнут, — late-load авторизует его, а не
         // захардкоженный me.weishu.kernelsu
         val conf = buildString {
-            append("su_manager=").append(pkg).append('\n')
+            append("su_manager=").append(suManager).append('\n')
             // Авто-софт-ребут как «auto reboot» в DirtyFrag: бутстрап сам
             // выполнит `ksud soft-reboot` из root-контекста после late-load
             append("soft_reboot=").append(if (prefs.settings().softRebootAuto) "1" else "0").append('\n')
@@ -253,6 +263,12 @@ class DirtyFragRunner(private val variant: KsuVariant) {
                 "--sender-port", senderPort.toString(),
                 "--spi", Integer.toUnsignedString(spiObj.spi),
                 "--aes-key", hex(aesKey),
+                // W1c: let dfroot.ko resolve offsetof(struct tracepoint, funcs) from BTF
+                // and zero __tracepoint_sys_exit->funcs before the UMH/ksud chain
+                // starts, which disarms vivo vr.ko's sys_exit probe. That probe
+                // kills a task right after it gains root creds and wedges the
+                // kernel, so the manager stage never completes without this.
+                "--vr-auto",
             )
             val pb = ProcessBuilder(cmd)
             pb.redirectErrorStream(true)
